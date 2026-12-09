@@ -1,0 +1,531 @@
+// honeywatch — turn raw auditd honeytoken events into readable alerts.
+//
+// Usage:
+//
+//	sudo honeywatch                  # query auditd for events tagged "honeytoken"
+//	honeywatch --file audit.log      # read raw audit records from a file
+//	cat audit.log | honeywatch --file -   # read from stdin
+//	honeywatch --syslog              # also send each alert to syslog
+//	honeywatch --report incident.md  # also write a Markdown incident report
+//	sudo honeywatch --follow         # watch the audit log live and alert as it happens
+//
+// An audit *event* is several *records* that share the same id, e.g.
+//
+//	type=SYSCALL msg=audit(1696780042.123:456): ... comm="cat" ... key="honeytoken"
+//	type=PATH    msg=audit(1696780042.123:456): ... name="/opt/honeytokens/x" ...
+//
+// We group records by that id, then pull the interesting fields out of each.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/syslog"
+	"os"
+	"os/exec"
+	"os/user"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	auditKey   = "honeytoken"
+	auditLog   = "/var/log/audit/audit.log"
+	timeLayout = "2006-01-02 15:04:05"
+)
+
+// What kind of tool touched the file? Keyed by the process name (comm=).
+var toolKinds = map[string]string{
+	"cat": "viewer", "less": "viewer", "more": "viewer", "head": "viewer", "tail": "viewer",
+	"grep": "search", "rg": "search", "find": "search", "strings": "search",
+	"vim": "editor", "vi": "editor", "nano": "editor", "vim.basic": "editor",
+	"cp": "copy", "scp": "copy", "rsync": "copy", "tar": "copy", "zip": "copy",
+	"python": "script", "python3": "script", "perl": "script", "bash": "script", "sh": "script",
+	"curl": "exfil", "wget": "exfil", "nc": "exfil", "base64": "exfil",
+}
+
+// x86_64 syscall numbers -> what the action was. Anything else is "other".
+var syscallActions = map[string]string{
+	"0": "read", "2": "open", "257": "open", "4": "stat", "6": "stat", "262": "stat",
+	"1": "write", "82": "rename", "87": "delete", "263": "delete",
+	"90": "chmod", "268": "chmod", "92": "chown", "260": "chown", "188": "setxattr",
+	"59": "execute", "322": "execute",
+}
+
+// Which actions are worse than a plain read.
+var highRiskActions = map[string]bool{
+	"write": true, "rename": true, "delete": true, "chmod": true,
+	"chown": true, "setxattr": true, "execute": true,
+}
+
+// Matches: type=SYSCALL msg=audit(1696780042.123:456): rest of line
+var recordRE = regexp.MustCompile(`^type=(\w+) msg=audit\(([\d.]+):(\d+)\):\s*(.*)`)
+
+// Matches key=value pairs where value may be quoted: pid=123 or comm="cat"
+var fieldRE = regexp.MustCompile(`(\w+)=("[^"]*"|\S+)`)
+
+// lookupUser resolves a uid to a login name. A variable so tests can stub it.
+var lookupUser = func(uid string) (string, error) {
+	u, err := user.LookupId(uid)
+	if err != nil {
+		return "", err
+	}
+	return u.Username, nil
+}
+
+type record struct {
+	typ    string
+	fields map[string]string
+}
+
+type event struct {
+	id      string
+	time    time.Time
+	records []record
+}
+
+type alert struct {
+	time          time.Time
+	file          string
+	user          string
+	effectiveUser string
+	process       string
+	exe           string
+	pid           string
+	action        string
+	kind          string
+	success       string
+	severity      string
+}
+
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+// ---------------------------------------------------------------------------
+// Reading input
+// ---------------------------------------------------------------------------
+
+// readFromAuditd asks ausearch for every raw record tagged with our key.
+func readFromAuditd() []string {
+	cmd := exec.Command("ausearch", "-k", auditKey, "--raw")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrNotFound) {
+		fatalf("ausearch not found. Is auditd installed? (sudo apt install auditd)")
+	}
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		fatalf("ausearch failed: %v", err)
+	}
+	if err != nil && !strings.Contains(strings.ToLower(stderr.String()), "no matches") {
+		fatalf("ausearch failed: %s", strings.TrimSpace(stderr.String()))
+	}
+	return splitLines(stdout.String())
+}
+
+func readFromFile(path string) []string {
+	var r io.Reader = os.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		defer f.Close()
+		r = f
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	return splitLines(string(data))
+}
+
+func splitLines(s string) []string {
+	return strings.Split(strings.TrimRight(s, "\n"), "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+// parseFields turns `pid=123 comm="cat"` into {"pid": "123", "comm": "cat"}.
+func parseFields(text string) map[string]string {
+	fields := map[string]string{}
+	for _, m := range fieldRE.FindAllStringSubmatch(text, -1) {
+		fields[m[1]] = strings.Trim(m[2], `"`)
+	}
+	return fields
+}
+
+// groupIntoEvents groups records by event id, keeping first-seen order.
+func groupIntoEvents(lines []string) []*event {
+	byID := map[string]*event{}
+	var order []*event
+	for _, line := range lines {
+		m := recordRE.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		recType, timestamp, eventID, rest := m[1], m[2], m[3], m[4]
+		ev, ok := byID[eventID]
+		if !ok {
+			ev = &event{id: eventID, time: parseTimestamp(timestamp)}
+			byID[eventID] = ev
+			order = append(order, ev)
+		}
+		ev.records = append(ev.records, record{recType, parseFields(rest)})
+	}
+	return order
+}
+
+// parseTimestamp turns "1696780042.123" into a local time.
+func parseTimestamp(s string) time.Time {
+	secs, frac, _ := strings.Cut(s, ".")
+	sec, _ := strconv.ParseInt(secs, 10, 64)
+	var nsec int64
+	if frac != "" {
+		frac = (frac + "000000000")[:9]
+		nsec, _ = strconv.ParseInt(frac, 10, 64)
+	}
+	return time.Unix(sec, nsec)
+}
+
+// summarize pulls the fields a human cares about out of one event.
+// It returns nil if the event did not touch one of our bait paths.
+func summarize(ev *event) *alert {
+	syscall := map[string]string{}
+	var paths []string
+	for _, r := range ev.records {
+		switch r.typ {
+		case "SYSCALL":
+			syscall = r.fields
+		case "PATH":
+			if name, ok := r.fields["name"]; ok {
+				paths = append(paths, name)
+			}
+		}
+	}
+
+	// Only alert on events that touched one of our bait paths.
+	var bait []string
+	for _, p := range paths {
+		if strings.HasPrefix(p, "/opt/") {
+			bait = append(bait, p)
+		}
+	}
+	if len(bait) == 0 {
+		return nil
+	}
+
+	get := func(key, def string) string {
+		if v, ok := syscall[key]; ok {
+			return v
+		}
+		return def
+	}
+
+	process := get("comm", "?")
+	action, ok := syscallActions[syscall["syscall"]]
+	if !ok {
+		action = "other"
+	}
+	kind, ok := toolKinds[process]
+	if !ok {
+		kind = "unknown"
+	}
+
+	// auid = the user who originally logged in, even if they ran sudo.
+	auid, hasAuid := syscall["auid"]
+	uid, hasUID := syscall["uid"]
+	return &alert{
+		time:          ev.time,
+		file:          bait[len(bait)-1],
+		user:          username(auid, hasAuid),
+		effectiveUser: username(uid, hasUID),
+		process:       process,
+		exe:           get("exe", "?"),
+		pid:           get("pid", "?"),
+		action:        action,
+		kind:          kind,
+		success:       get("success", "?"),
+		severity:      severity(action, kind),
+	}
+}
+
+// severity: every hit is bad. Modifying, executing, or exfiltrating the bait is worse.
+func severity(action, kind string) string {
+	if highRiskActions[action] || kind == "exfil" || kind == "copy" {
+		return "CRITICAL"
+	}
+	return "HIGH"
+}
+
+// username turns "1000" into "user". Falls back to the raw number.
+func username(uid string, present bool) string {
+	if !present || uid == "4294967295" { // 4294967295 = unset auid
+		return "unknown"
+	}
+	if _, err := strconv.Atoi(uid); err == nil {
+		if name, err := lookupUser(uid); err == nil {
+			return name
+		}
+	}
+	return "uid " + uid
+}
+
+// ---------------------------------------------------------------------------
+// Live mode
+// ---------------------------------------------------------------------------
+
+// follow tails the audit log forever. Records for one event arrive over several
+// lines, so we collect them by event id and hand the event over once it is
+// complete. auditd ends each event with a PROCTITLE (or EOE) record; as a
+// safety net we also flush anything that has been waiting more than two seconds.
+func follow(path string, onAlert func(*alert)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Seek(0, io.SeekEnd); err != nil { // only new activity matters
+		return err
+	}
+
+	pending := map[string]*event{}     // event id -> event
+	lastSeen := map[string]time.Time{} // event id -> time we last got a record for it
+
+	flush := func(id string) {
+		ev := pending[id]
+		delete(pending, id)
+		delete(lastSeen, id)
+		if a := summarize(ev); a != nil {
+			onAlert(a)
+		}
+	}
+
+	reader := bufio.NewReader(f)
+	var partial string // a line auditd has not finished writing yet
+	for {
+		chunk, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if err == io.EOF {
+			partial += chunk
+			var stale []string
+			for id, t := range lastSeen {
+				if time.Since(t) > 2*time.Second {
+					stale = append(stale, id)
+				}
+			}
+			sort.Strings(stale)
+			for _, id := range stale {
+				flush(id)
+			}
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		line := partial + chunk
+		partial = ""
+
+		if !strings.Contains(line, auditKey) && !mentionsPending(line, pending) {
+			continue // unrelated event, skip cheaply
+		}
+
+		for _, ev := range groupIntoEvents([]string{line}) {
+			if existing, ok := pending[ev.id]; ok {
+				existing.records = append(existing.records, ev.records...)
+			} else {
+				pending[ev.id] = ev
+			}
+			lastSeen[ev.id] = time.Now()
+			if t := ev.records[0].typ; t == "PROCTITLE" || t == "EOE" {
+				flush(ev.id)
+			}
+		}
+	}
+}
+
+func mentionsPending(line string, pending map[string]*event) bool {
+	for id := range pending {
+		if strings.Contains(line, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+func formatAlert(a *alert) string {
+	return "🚨 HONEYTOKEN TRIGGERED\n" +
+		"\n" +
+		fmt.Sprintf("File:     %s\n", a.file) +
+		fmt.Sprintf("User:     %s (running as %s)\n", a.user, a.effectiveUser) +
+		fmt.Sprintf("Process:  %s (%s)\n", a.process, a.exe) +
+		fmt.Sprintf("Action:   %s via %s\n", a.action, a.kind) +
+		fmt.Sprintf("PID:      %s\n", a.pid) +
+		fmt.Sprintf("Time:     %s\n", a.time.Format(timeLayout)) +
+		fmt.Sprintf("Success:  %s\n", a.success) +
+		"\n" +
+		fmt.Sprintf("Severity: %s\n", a.severity)
+}
+
+// syslogWriter is opened on first use: one line per alert, tagged
+// "honeywatch", priority auth.crit.
+var syslogWriter *syslog.Writer
+
+func sendToSyslog(a *alert) {
+	if syslogWriter == nil {
+		w, err := syslog.New(syslog.LOG_AUTH|syslog.LOG_CRIT, "honeywatch")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "honeywatch: cannot reach syslog: %v\n", err)
+			return
+		}
+		syslogWriter = w
+	}
+	msg := fmt.Sprintf("HONEYTOKEN %s file=%s user=%s process=%s action=%s pid=%s time=%s",
+		a.severity, a.file, a.user, a.process, a.action, a.pid,
+		a.time.Format("2006-01-02T15:04:05"))
+	if err := syslogWriter.Crit(msg); err != nil {
+		fmt.Fprintf(os.Stderr, "honeywatch: syslog write failed: %v\n", err)
+	}
+}
+
+// writeReport writes a short Markdown incident report.
+func writeReport(alerts []*alert, path string) error {
+	first, last := alerts[0].time, alerts[len(alerts)-1].time
+	worst := "HIGH"
+	fileSet, userSet := map[string]bool{}, map[string]bool{}
+	for _, a := range alerts {
+		fileSet[a.file] = true
+		userSet[a.user] = true
+		if a.severity == "CRITICAL" {
+			worst = "CRITICAL"
+		}
+	}
+
+	lines := []string{
+		"# Honeytoken Incident Report",
+		"",
+		"Generated: " + time.Now().Format(timeLayout),
+		"",
+		"## Summary",
+		"",
+		fmt.Sprintf("- Alerts: %d", len(alerts)),
+		"- Highest severity: " + worst,
+		fmt.Sprintf("- Window: %s to %s", first.Format(timeLayout), last.Format(timeLayout)),
+		"- Users involved: " + strings.Join(sortedKeys(userSet), ", "),
+		"- Files touched: " + strings.Join(sortedKeys(fileSet), ", "),
+		"",
+		"## Timeline",
+		"",
+		"| Time | User | Process | Action | File | Severity |",
+		"|------|------|---------|--------|------|----------|",
+	}
+	for _, a := range alerts {
+		lines = append(lines, fmt.Sprintf("| %s | %s | %s | %s | %s | %s |",
+			a.time.Format(timeLayout), a.user, a.process, a.action, a.file, a.severity))
+	}
+	lines = append(lines,
+		"",
+		"## Recommended actions",
+		"",
+		"1. Confirm with each listed user whether the access was expected.",
+		"2. Review that user's shell history and other auditd events around the window above.",
+		"3. If unexplained, treat the host as compromised and rotate any real credentials it can reach.",
+		"",
+	)
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func main() {
+	var (
+		file       string
+		followMode bool
+		useSyslog  bool
+		report     string
+	)
+	fileHelp := "read raw audit records from `PATH` ('-' for stdin) instead of ausearch"
+	flag.StringVar(&file, "file", "", fileHelp)
+	flag.StringVar(&file, "f", "", "shorthand for --file")
+	flag.BoolVar(&followMode, "follow", false, "tail "+auditLog+" and print alerts as they happen")
+	flag.BoolVar(&useSyslog, "syslog", false, "also send each alert to syslog (auth.crit)")
+	flag.StringVar(&report, "report", "", "also write a Markdown incident report to `PATH`")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Readable alerts from auditd honeytoken events.\n\nUsage: honeywatch [flags]")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if followMode {
+		logPath := file
+		if logPath == "" {
+			logPath = auditLog
+		}
+		fmt.Printf("honeywatch: watching %s for key '%s'...\n", logPath, auditKey)
+		err := follow(logPath, func(a *alert) {
+			fmt.Println(formatAlert(a))
+			if useSyslog {
+				sendToSyslog(a)
+			}
+		})
+		fatalf("honeywatch: %v", err)
+	}
+
+	var lines []string
+	if file != "" {
+		lines = readFromFile(file)
+	} else {
+		lines = readFromAuditd()
+	}
+
+	var alerts []*alert
+	for _, ev := range groupIntoEvents(lines) {
+		if a := summarize(ev); a != nil {
+			alerts = append(alerts, a)
+		}
+	}
+
+	if len(alerts) == 0 {
+		fmt.Println("No honeytoken activity. All quiet.")
+		return
+	}
+
+	sort.SliceStable(alerts, func(i, j int) bool { return alerts[i].time.Before(alerts[j].time) })
+	for _, a := range alerts {
+		fmt.Println(formatAlert(a))
+		if useSyslog {
+			sendToSyslog(a)
+		}
+	}
+	fmt.Printf("%d alert(s).\n", len(alerts))
+
+	if report != "" {
+		if err := writeReport(alerts, report); err != nil {
+			fatalf("honeywatch: %v", err)
+		}
+		fmt.Printf("incident report written to %s\n", report)
+	}
+}

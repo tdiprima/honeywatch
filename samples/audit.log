@@ -1,0 +1,18 @@
+type=SYSCALL msg=audit(1759924101.112:1201): arch=c000003e syscall=257 success=yes exit=3 a0=ffffff9c a1=7ffd5d3c a2=0 a3=0 items=1 ppid=19001 pid=19020 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=3 comm="cat" exe="/usr/bin/cat" subj=unconfined key="honeytoken"
+type=CWD msg=audit(1759924101.112:1201): cwd="/home/user"
+type=PATH msg=audit(1759924101.112:1201): item=0 name="/opt/honeytokens/AWS_PRODUCTION_KEYS.txt" inode=393222 dev=08:02 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL cap_fp=0 cap_fi=0 cap_fe=0 cap_fver=0 cap_frootid=0
+type=PROCTITLE msg=audit(1759924101.112:1201): proctitle=636174002F6F70742F686F6E6579746F6B656E732F4157535F50524F44554354494F4E5F4B4559532E747874
+type=SYSCALL msg=audit(1759924501.500:1350): arch=c000003e syscall=257 success=yes exit=3 a0=ffffff9c a1=55d0 a2=241 a3=1b6 items=2 ppid=19500 pid=19530 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts1 ses=3 comm="vim.basic" exe="/usr/bin/vim.basic" subj=unconfined key="honeytoken"
+type=CWD msg=audit(1759924501.500:1350): cwd="/root"
+type=PATH msg=audit(1759924501.500:1350): item=0 name="/opt/internal-api/" inode=393217 dev=08:02 mode=040755 ouid=0 ogid=0 rdev=00:00 nametype=PARENT
+type=PATH msg=audit(1759924501.500:1350): item=1 name="/opt/internal-api/.env" inode=393230 dev=08:02 mode=0100600 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL
+type=PROCTITLE msg=audit(1759924501.500:1350): proctitle=76696D002F6F70742F696E7465726E616C2D6170692F2E656E76
+type=SYSCALL msg=audit(1759924300.010:1300): arch=c000003e syscall=257 success=yes exit=4 a0=ffffff9c a1=7ffe a2=0 a3=0 items=1 ppid=20100 pid=20111 auid=4294967295 uid=33 gid=33 euid=33 suid=33 fsuid=33 egid=33 sgid=33 fsgid=33 tty=(none) ses=4294967295 comm="curl" exe="/usr/bin/curl" subj=unconfined key="honeytoken"
+type=PATH msg=audit(1759924300.010:1300): item=0 name="/opt/honeytokens/payroll_passwords.csv" inode=393223 dev=08:02 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL
+type=PROCTITLE msg=audit(1759924300.010:1300): proctitle=6375726C
+type=SYSCALL msg=audit(1759924700.900:1400): arch=c000003e syscall=87 success=no exit=-13 a0=55 a1=0 a2=0 a3=0 items=2 ppid=21000 pid=21007 auid=1001 uid=1001 gid=1001 euid=1001 suid=1001 fsuid=1001 egid=1001 sgid=1001 fsgid=1001 tty=pts2 ses=5 comm="rm" exe="/usr/bin/rm" subj=unconfined key="honeytoken"
+type=PATH msg=audit(1759924700.900:1400): item=1 name="/opt/honeytokens/DO_NOT_DELETE_PROD.key" inode=393225 dev=08:02 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=DELETE
+type=PROCTITLE msg=audit(1759924700.900:1400): proctitle=726D
+type=SYSCALL msg=audit(1759924800.000:1500): arch=c000003e syscall=257 success=yes exit=3 a0=ffffff9c a1=1 a2=0 a3=0 items=1 ppid=1 pid=999 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=3 comm="cat" exe="/usr/bin/cat" subj=unconfined key="honeytoken"
+type=PATH msg=audit(1759924800.000:1500): item=0 name="/etc/hostname" inode=1 dev=08:02 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=NORMAL
+this line is not an audit record and should be ignored
