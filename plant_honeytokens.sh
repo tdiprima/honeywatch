@@ -5,7 +5,8 @@
 #   sudo ./plant_honeytokens.sh            # installs under /
 #   HONEY_ROOT=/tmp/test ./plant_honeytokens.sh   # for local testing
 #
-# Safe to run more than once.
+# Safe to run more than once: identical bait is skipped, and any other existing
+# file or symlink at a bait path stops the script untouched.
 
 set -euo pipefail
 
@@ -14,12 +15,20 @@ TOKEN_DIR="$ROOT/opt/honeytokens"
 ENV_DIR="$ROOT/opt/internal-api"
 
 # write_file PATH CONTENT
-# Creates the file, fills it, and makes it world-readable so the bait is tempting.
+# Creates the file, world-readable so the bait is tempting. Never overwrites.
 write_file() {
     local path="$1"
     local content="$2"
-    printf '%s\n' "$content" > "$path"
-    chmod 644 "$path"
+    if [[ -f "$path" && ! -L "$path" ]] && printf '%s\n' "$content" | cmp -s - "$path"; then
+        echo "already planted: $path"
+        return
+    fi
+    if [[ -e "$path" || -L "$path" ]]; then
+        echo "refusing to overwrite $path: it exists and is not our bait" >&2
+        exit 1
+    fi
+    # noclobber creates with O_EXCL, so a file or link that appears now is not followed.
+    (umask 022; set -o noclobber; printf '%s\n' "$content" > "$path")
     echo "planted: $path"
 }
 

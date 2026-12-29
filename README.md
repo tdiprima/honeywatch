@@ -90,7 +90,7 @@ The alert names the kind of tool involved: viewer (`cat`, `less`), editor (`vim`
 | `honeywatch.rules` | auditd watch rules |
 | `install_audit_rules.sh` | installs auditd if needed and loads the rules |
 | `main.go` | the detector (`go build` produces `./honeywatch`) |
-| `main_test.go` | parser tests (`go test ./...`) |
+| `main_test.go` | parser, live mode, and planting tests (`go test ./...`) |
 | `honeywatch.service` | systemd unit |
 | `install_service.sh` | installs the built binary and enables the service |
 | `samples/audit.log` | fake audit events for testing the parser |
@@ -111,7 +111,9 @@ cat samples/audit.log | ./honeywatch --file -
 ## Caveats
 
 - Syscall-to-action mapping assumes x86_64. On arm64 the numbers differ and actions will show as `other`.
-- The honeytoken directory watch (`-w /opt/honeytokens -p wa`) also fires when you re-run `plant_honeytokens.sh`. That is expected.
+- Re-running `plant_honeytokens.sh` reads the existing bait to compare it, which trips the wire. That is expected.
+- `plant_honeytokens.sh` never overwrites. If a bait path already holds something else, it stops with an error.
+- A file shown as `unresolved:NAME` was opened relative to a directory auditd did not record. Treat it as a real hit.
 - Built with `CGO_ENABLED=0`, user names come from `/etc/passwd` only, so LDAP/SSSD users show as `uid N`. Build without that flag (cgo on) if you need them resolved.
 - `auditd` must be running or nothing is logged. Check with `sudo auditctl -l`.
 

@@ -20,6 +20,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -163,6 +165,13 @@ func parseFields(text string) map[string]string {
 	fields := map[string]string{}
 	for _, m := range fieldRE.FindAllStringSubmatch(text, -1) {
 		fields[m[1]] = strings.Trim(m[2], `"`)
+		// The kernel hex-encodes paths with spaces or control characters, and
+		// leaves them unquoted. Quote keeps control characters out of alerts.
+		if (m[1] == "name" || m[1] == "cwd") && m[2][0] != '"' {
+			if raw, err := hex.DecodeString(m[2]); err == nil {
+				fields[m[1]] = strings.Trim(strconv.Quote(string(raw)), `"`)
+			}
+		}
 	}
 	return fields
 }
@@ -200,30 +209,85 @@ func parseTimestamp(s string) time.Time {
 	return time.Unix(sec, nsec)
 }
 
+// usesCWD reports whether relative paths in this syscall start at the CWD, as
+// opposed to a directory descriptor we cannot look up. Unsure means false.
+func usesCWD(syscall map[string]string) bool {
+	if syscall["arch"] != "c000003e" { // the numbers below are x86_64 only
+		return false
+	}
+	atCWD := func(arg string) bool { // AT_FDCWD (-100), as 32 or 64 bits
+		return syscall[arg] == "ffffff9c" || syscall[arg] == "ffffffffffffff9c"
+	}
+	switch syscall["syscall"] {
+	case "2", "4", "6", "21", "59", "76", // open stat lstat access execve truncate
+		"82", "83", "84", "85", "86", "87", // rename mkdir rmdir creat link unlink
+		"88", "89", "90", "92", "94", // symlink readlink chmod chown lchown
+		"132", "188", "189", "197", "198", "235": // utime (l)setxattr (l)removexattr utimes
+		return true
+	case "264", "265", "316": // renameat linkat renameat2 take two directories
+		return atCWD("a0") && atCWD("a2")
+	case "266": // symlinkat
+		return atCWD("a1")
+	}
+	return atCWD("a0")
+}
+
+// baitPath picks the bait path an event touched, or "" if there is none.
+// Targets win over PARENT directories, and known paths over unresolved ones.
+func baitPath(ev *event, syscall map[string]string) string {
+	cwd := ""
+	for _, r := range ev.records {
+		if r.typ == "CWD" {
+			cwd = r.fields["cwd"]
+		}
+	}
+	canResolve := path.IsAbs(cwd) && usesCWD(syscall)
+
+	best, bestRank := "", 0
+	for _, r := range ev.records {
+		name, ok := r.fields["name"]
+		if r.typ != "PATH" || !ok {
+			continue
+		}
+		noName := name == "" || name == "(null)" // descriptor-only call, e.g. fchmod
+		rank := 2
+		switch {
+		case path.IsAbs(name):
+			name = path.Clean(name)
+		case canResolve && !noName:
+			name = path.Join(cwd, name)
+		case syscall["key"] == auditKey:
+			name = "unresolved:" + name
+			rank = 1
+		default:
+			continue
+		}
+		if rank == 2 && name != "/opt" && !strings.HasPrefix(name, "/opt/") {
+			continue
+		}
+		if r.fields["nametype"] != "PARENT" {
+			rank += 2
+		}
+		if rank >= bestRank {
+			best, bestRank = name, rank
+		}
+	}
+	return best
+}
+
 // summarize pulls the fields a human cares about out of one event.
 // It returns nil if the event did not touch one of our bait paths.
 func summarize(ev *event) *alert {
 	syscall := map[string]string{}
-	var paths []string
 	for _, r := range ev.records {
-		switch r.typ {
-		case "SYSCALL":
+		if r.typ == "SYSCALL" {
 			syscall = r.fields
-		case "PATH":
-			if name, ok := r.fields["name"]; ok {
-				paths = append(paths, name)
-			}
 		}
 	}
 
 	// Only alert on events that touched one of our bait paths.
-	var bait []string
-	for _, p := range paths {
-		if strings.HasPrefix(p, "/opt/") {
-			bait = append(bait, p)
-		}
-	}
-	if len(bait) == 0 {
+	bait := baitPath(ev, syscall)
+	if bait == "" {
 		return nil
 	}
 
@@ -249,7 +313,7 @@ func summarize(ev *event) *alert {
 	uid, hasUID := syscall["uid"]
 	return &alert{
 		time:          ev.time,
-		file:          bait[len(bait)-1],
+		file:          bait,
 		user:          username(auid, hasAuid),
 		effectiveUser: username(uid, hasUID),
 		process:       process,
@@ -291,12 +355,16 @@ func username(uid string, present bool) string {
 // lines, so we collect them by event id and hand the event over once it is
 // complete. auditd ends each event with a PROCTITLE (or EOE) record; as a
 // safety net we also flush anything that has been waiting more than two seconds.
+//
+// When the log is rotated or truncated we carry on from the start of the new one.
+// shortcut: two rotations, or a truncate and regrow past our offset, within one
+// 500ms poll lose records; use inotify or an audisp plugin if logs roll that fast.
 func follow(path string, onAlert func(*alert)) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { f.Close() }()                     // f changes on rotation
 	if _, err := f.Seek(0, io.SeekEnd); err != nil { // only new activity matters
 		return err
 	}
@@ -315,6 +383,7 @@ func follow(path string, onAlert func(*alert)) error {
 
 	reader := bufio.NewReader(f)
 	var partial string // a line auditd has not finished writing yet
+	var next *os.File  // the replacement log, while we drain the old one
 	for {
 		chunk, err := reader.ReadString('\n')
 		if err != nil && err != io.EOF {
@@ -322,6 +391,25 @@ func follow(path string, onAlert func(*alert)) error {
 		}
 		if err == io.EOF {
 			partial += chunk
+			if next != nil { // old log drained
+				f.Close()
+				f, next = next, nil
+				reader.Reset(f)
+				partial = ""
+				continue
+			}
+			var restarted bool
+			next, restarted, err = checkRotation(f, path)
+			if err != nil {
+				return err
+			}
+			if restarted {
+				reader.Reset(f)
+				partial = ""
+			}
+			if next != nil || restarted {
+				continue
+			}
 			var stale []string
 			for id, t := range lastSeen {
 				if time.Since(t) > 2*time.Second {
@@ -354,6 +442,38 @@ func follow(path string, onAlert func(*alert)) error {
 			}
 		}
 	}
+}
+
+// checkRotation compares the open log, read to EOF, with what is at path now.
+// It returns the replacement if there is one, or rewinds f if it was truncated.
+func checkRotation(f *os.File, path string) (next *os.File, restarted bool, err error) {
+	current, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil // mid-rotation, try again next poll
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !os.SameFile(opened, current) {
+		if current.Size() == 0 {
+			return nil, false, nil // the writer may still be using the old log
+		}
+		next, err = os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return next, false, err
+	}
+	offset, err := f.Seek(0, io.SeekCurrent)
+	if err != nil || current.Size() >= offset {
+		return nil, false, err
+	}
+	_, err = f.Seek(0, io.SeekStart)
+	return nil, true, err
 }
 
 func mentionsPending(line string, pending map[string]*event) bool {
