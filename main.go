@@ -20,6 +20,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -43,6 +44,12 @@ const (
 	timeLayout = "2006-01-02 15:04:05"
 )
 
+//go:embed honeywatch.rules
+var rulesFile string
+
+// The paths our audit rules watch. A directory watch covers everything below it.
+var watches = parseWatches(rulesFile)
+
 // What kind of tool touched the file? Keyed by the process name (comm=).
 var toolKinds = map[string]string{
 	"cat": "viewer", "less": "viewer", "more": "viewer", "head": "viewer", "tail": "viewer",
@@ -57,18 +64,20 @@ var toolKinds = map[string]string{
 var syscallActions = map[string]string{
 	"0": "read", "2": "open", "257": "open", "4": "stat", "6": "stat", "262": "stat",
 	"1": "write", "82": "rename", "87": "delete", "263": "delete",
+	"264": "rename", "316": "rename", "76": "truncate", "77": "truncate", "85": "truncate",
 	"90": "chmod", "268": "chmod", "92": "chown", "260": "chown", "188": "setxattr",
 	"59": "execute", "322": "execute",
 }
 
 // Which actions are worse than a plain read.
 var highRiskActions = map[string]bool{
-	"write": true, "rename": true, "delete": true, "chmod": true,
+	"write": true, "truncate": true, "rename": true, "delete": true, "chmod": true,
 	"chown": true, "setxattr": true, "execute": true,
 }
 
 // Matches: type=SYSCALL msg=audit(1696780042.123:456): rest of line
-var recordRE = regexp.MustCompile(`^type=(\w+) msg=audit\(([\d.]+):(\d+)\):\s*(.*)`)
+// with an optional node=HOST in front.
+var recordRE = regexp.MustCompile(`^(?:node=(\S+)\s+)?type=(\w+) msg=audit\(([\d.]+):(\d+)\):\s*(.*)`)
 
 // Matches key=value pairs where value may be quoted: pid=123 or comm="cat"
 var fieldRE = regexp.MustCompile(`(\w+)=("[^"]*"|\S+)`)
@@ -160,6 +169,27 @@ func splitLines(s string) []string {
 // Parsing
 // ---------------------------------------------------------------------------
 
+// parseWatches lists the paths of the "-w PATH ... -k honeytoken" rules.
+func parseWatches(rules string) []string {
+	var paths []string
+	for _, line := range strings.Split(rules, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 4 && f[0] == "-w" && f[len(f)-2] == "-k" && f[len(f)-1] == auditKey {
+			paths = append(paths, path.Clean(f[1]))
+		}
+	}
+	return paths
+}
+
+func isWatched(p string) bool {
+	for _, w := range watches {
+		if p == w || strings.HasPrefix(p, w+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // parseFields turns `pid=123 comm="cat"` into {"pid": "123", "comm": "cat"}.
 func parseFields(text string) map[string]string {
 	fields := map[string]string{}
@@ -176,25 +206,48 @@ func parseFields(text string) map[string]string {
 	return fields
 }
 
+// header identifies the event a record belongs to. Serials restart at boot and
+// differ per host, so the id is node, full timestamp and serial together.
+type header struct {
+	id   string
+	time time.Time
+	typ  string
+	rest string // the fields after the header, not parsed yet
+}
+
+func parseHeader(line string) (header, bool) {
+	m := recordRE.FindStringSubmatch(strings.TrimSpace(line))
+	if m == nil {
+		return header{}, false
+	}
+	node, typ, timestamp, serial, rest := m[1], m[2], m[3], m[4], m[5]
+	return header{node + " " + timestamp + ":" + serial, parseTimestamp(timestamp), typ, rest}, true
+}
+
 // groupIntoEvents groups records by event id, keeping first-seen order.
 func groupIntoEvents(lines []string) []*event {
 	byID := map[string]*event{}
 	var order []*event
 	for _, line := range lines {
-		m := recordRE.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil {
+		h, ok := parseHeader(line)
+		if !ok {
 			continue
 		}
-		recType, timestamp, eventID, rest := m[1], m[2], m[3], m[4]
-		ev, ok := byID[eventID]
+		ev, ok := byID[h.id]
 		if !ok {
-			ev = &event{id: eventID, time: parseTimestamp(timestamp)}
-			byID[eventID] = ev
+			ev = &event{id: h.id, time: h.time}
+			byID[h.id] = ev
 			order = append(order, ev)
 		}
-		ev.records = append(ev.records, record{recType, parseFields(rest)})
+		ev.records = append(ev.records, record{h.typ, parseFields(h.rest)})
 	}
 	return order
+}
+
+// isCall reports whether a record type carries the audit key and the process.
+// io_uring operations log URINGOP in place of SYSCALL.
+func isCall(typ string) bool {
+	return typ == "SYSCALL" || typ == "URINGOP"
 }
 
 // parseTimestamp turns "1696780042.123" into a local time.
@@ -256,13 +309,11 @@ func baitPath(ev *event, syscall map[string]string) string {
 			name = path.Clean(name)
 		case canResolve && !noName:
 			name = path.Join(cwd, name)
-		case syscall["key"] == auditKey:
+		default:
 			name = "unresolved:" + name
 			rank = 1
-		default:
-			continue
 		}
-		if rank == 2 && name != "/opt" && !strings.HasPrefix(name, "/opt/") {
+		if rank == 2 && !isWatched(name) {
 			continue
 		}
 		if r.fields["nametype"] != "PARENT" {
@@ -275,14 +326,43 @@ func baitPath(ev *event, syscall map[string]string) string {
 	return best
 }
 
+// classifyAction names what the syscall did. Watch rules log the open and not
+// the writes after it, so the open flags are the only sign of a write.
+func classifyAction(syscall map[string]string) string {
+	action, ok := syscallActions[syscall["syscall"]]
+	if !ok {
+		return "other"
+	}
+	if action != "open" {
+		return action
+	}
+	arg := "a1" // open(path, flags)
+	if syscall["syscall"] == "257" {
+		arg = "a2" // openat(dirfd, path, flags)
+	}
+	flags, err := strconv.ParseUint(syscall[arg], 16, 64)
+	switch {
+	case err != nil:
+		return "open"
+	case flags&0x200 != 0: // O_TRUNC
+		return "truncate"
+	case flags&3 != 0: // O_WRONLY or O_RDWR
+		return "write"
+	}
+	return "open"
+}
+
 // summarize pulls the fields a human cares about out of one event.
-// It returns nil if the event did not touch one of our bait paths.
+// It returns nil if the event lacks our audit key or touched no bait path.
 func summarize(ev *event) *alert {
 	syscall := map[string]string{}
 	for _, r := range ev.records {
-		if r.typ == "SYSCALL" {
+		if isCall(r.typ) {
 			syscall = r.fields
 		}
+	}
+	if syscall["key"] != auditKey {
+		return nil
 	}
 
 	// Only alert on events that touched one of our bait paths.
@@ -299,10 +379,7 @@ func summarize(ev *event) *alert {
 	}
 
 	process := get("comm", "?")
-	action, ok := syscallActions[syscall["syscall"]]
-	if !ok {
-		action = "other"
-	}
+	action := classifyAction(syscall)
 	kind, ok := toolKinds[process]
 	if !ok {
 		kind = "unknown"
@@ -310,12 +387,15 @@ func summarize(ev *event) *alert {
 
 	// auid = the user who originally logged in, even if they ran sudo.
 	auid, hasAuid := syscall["auid"]
-	uid, hasUID := syscall["uid"]
+	euid, hasEUID := syscall["euid"]
+	if !hasEUID {
+		euid, hasEUID = syscall["uid"]
+	}
 	return &alert{
 		time:          ev.time,
 		file:          bait,
 		user:          username(auid, hasAuid),
-		effectiveUser: username(uid, hasUID),
+		effectiveUser: username(euid, hasEUID),
 		process:       process,
 		exe:           get("exe", "?"),
 		pid:           get("pid", "?"),
@@ -382,8 +462,9 @@ func follow(path string, onAlert func(*alert)) error {
 	}
 
 	reader := bufio.NewReader(f)
-	var partial string // a line auditd has not finished writing yet
-	var next *os.File  // the replacement log, while we drain the old one
+	var partial string  // a line auditd has not finished writing yet
+	var next *os.File   // the replacement log, while we drain the old one
+	understood := false // a record parsed, or we already warned that none do
 	for {
 		chunk, err := reader.ReadString('\n')
 		if err != nil && err != io.EOF {
@@ -426,22 +507,39 @@ func follow(path string, onAlert func(*alert)) error {
 		line := partial + chunk
 		partial = ""
 
-		if !strings.Contains(line, auditKey) && !mentionsPending(line, pending) {
-			continue // unrelated event, skip cheaply
+		h, ok := parseHeader(line)
+		if !ok {
+			if !understood && strings.TrimSpace(line) != "" {
+				warnUnparsed()
+				understood = true
+			}
+			continue
 		}
+		understood = true
 
-		for _, ev := range groupIntoEvents([]string{line}) {
-			if existing, ok := pending[ev.id]; ok {
-				existing.records = append(existing.records, ev.records...)
-			} else {
-				pending[ev.id] = ev
+		// The kernel writes the call record first, and only it has the key.
+		ev := pending[h.id]
+		if ev == nil && !isCall(h.typ) {
+			continue
+		}
+		fields := parseFields(h.rest)
+		if ev == nil {
+			if fields["key"] != auditKey {
+				continue
 			}
-			lastSeen[ev.id] = time.Now()
-			if t := ev.records[0].typ; t == "PROCTITLE" || t == "EOE" {
-				flush(ev.id)
-			}
+			ev = &event{id: h.id, time: h.time}
+			pending[h.id] = ev
+		}
+		ev.records = append(ev.records, record{h.typ, fields})
+		lastSeen[h.id] = time.Now()
+		if h.typ == "PROCTITLE" || h.typ == "EOE" {
+			flush(h.id)
 		}
 	}
+}
+
+func warnUnparsed() {
+	fmt.Fprintln(os.Stderr, "honeywatch: warning: input has lines but none parse as audit records; check the log format")
 }
 
 // checkRotation compares the open log, read to EOF, with what is at path now.
@@ -474,15 +572,6 @@ func checkRotation(f *os.File, path string) (next *os.File, restarted bool, err 
 	}
 	_, err = f.Seek(0, io.SeekStart)
 	return nil, true, err
-}
-
-func mentionsPending(line string, pending map[string]*event) bool {
-	for id := range pending {
-		if strings.Contains(line, id) {
-			return true
-		}
-	}
-	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -621,8 +710,14 @@ func main() {
 		lines = readFromAuditd()
 	}
 
+	events := groupIntoEvents(lines)
+	if len(events) == 0 && strings.TrimSpace(strings.Join(lines, "")) != "" {
+		warnUnparsed()
+		return // "All quiet" would be a false promise
+	}
+
 	var alerts []*alert
-	for _, ev := range groupIntoEvents(lines) {
+	for _, ev := range events {
 		if a := summarize(ev); a != nil {
 			alerts = append(alerts, a)
 		}

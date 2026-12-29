@@ -10,12 +10,12 @@ Plant fake credential files that nobody should ever touch. Watch them with `audi
 File:     /opt/internal-api/.env
 User:     user (running as root)
 Process:  vim (/usr/bin/vim.basic)
-Action:   open via editor
+Action:   truncate via editor
 PID:      19530
 Time:     2025-10-08 07:48:21
 Success:  yes
 
-Severity: HIGH
+Severity: CRITICAL
 ```
 
 This is not a vulnerable service exposed to the internet. It is a tripwire: the files are bait, the contents are fake, and any access at all is suspicious.
@@ -57,7 +57,7 @@ Every value inside is obviously fake (`TOTALLY_FAKE_DO_NOT_USE`, `sk_live_THISIS
 
 1. **`honeywatch.rules`** tells auditd to log every read, write, execute, and attribute change (`-p rwxa`) on each bait file, tagged with the key `honeytoken`.
 2. **`honeywatch`** (built from `main.go`) reads those events, either from `ausearch -k honeytoken` or by tailing `/var/log/audit/audit.log`, and groups the multi-line records into one event each.
-3. For each event it pulls out the file, the user who logged in (`auid`, which survives `sudo`), the effective user, the process, and the syscall, then prints an alert.
+3. For each event it pulls out the file, the user who logged in (`auid`, which survives `sudo`), the effective user (`euid`), the process, and the syscall, then prints an alert.
 
 ## Usage
 
@@ -75,8 +75,8 @@ Flags combine, e.g. `--follow --syslog` is what the systemd service runs.
 
 | Severity | When |
 |----------|------|
-| HIGH     | the file was opened, read, or stat'd |
-| CRITICAL | it was written, renamed, deleted, chmod/chown'd, executed, or touched by a copy/exfil tool (`cp`, `scp`, `curl`, `base64`, ...) |
+| HIGH     | the file was opened read-only, read, or stat'd |
+| CRITICAL | it was opened for writing, truncated, renamed, deleted, chmod/chown'd, executed, or touched by a copy/exfil tool (`cp`, `scp`, `curl`, `base64`, ...) |
 
 ### Process classification
 
@@ -87,7 +87,7 @@ The alert names the kind of tool involved: viewer (`cat`, `less`), editor (`vim`
 | File | Purpose |
 |------|---------|
 | `plant_honeytokens.sh` | creates the bait files (`HONEY_ROOT=/tmp/x` to test without root) |
-| `honeywatch.rules` | auditd watch rules |
+| `honeywatch.rules` | auditd watch rules; also built into the binary, so rebuild and reinstall after editing |
 | `install_audit_rules.sh` | installs auditd if needed and loads the rules |
 | `main.go` | the detector (`go build` produces `./honeywatch`) |
 | `main_test.go` | parser, live mode, and planting tests (`go test ./...`) |

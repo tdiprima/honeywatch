@@ -63,7 +63,7 @@ func TestSampleLog(t *testing.T) {
 		file, user, effUser, action, kind, severity string
 	}{
 		{"/opt/honeytokens/AWS_PRODUCTION_KEYS.txt", "alice", "alice", "open", "viewer", "HIGH"},
-		{"/opt/internal-api/.env", "alice", "root", "open", "editor", "HIGH"},
+		{"/opt/internal-api/.env", "alice", "root", "truncate", "editor", "CRITICAL"},
 		{"/opt/honeytokens/payroll_passwords.csv", "unknown", "www-data", "open", "exfil", "CRITICAL"},
 		{"/opt/honeytokens/DO_NOT_DELETE_PROD.key", "bob", "bob", "delete", "unknown", "CRITICAL"},
 	}
@@ -199,7 +199,10 @@ func TestFollowSurvivesRotation(t *testing.T) {
 	go func() { done <- follow(log, func(a *alert) { pids <- a.pid }) }()
 	time.Sleep(200 * time.Millisecond) // let it open the log and seek to the end
 
-	write(log, auditEvent(2), os.O_APPEND)
+	// Another key, and a PATH with no SYSCALL, must not alert.
+	write(log, strings.ReplaceAll(auditEvent(90), `key="honeytoken"`, `key="other" comm="honeytoken"`), os.O_APPEND)
+	write(log, strings.SplitAfterN(auditEvent(91), "\n", 2)[1], os.O_APPEND)
+	write(log, "node=server1 "+strings.ReplaceAll(strings.TrimSpace(auditEvent(2)), "\n", "\nnode=server1 ")+"\n", os.O_APPEND)
 	expect("2")
 
 	// Rename with a late write to the old log, a gap, then a replacement.
@@ -280,5 +283,122 @@ func TestPlantNeverOverwrites(t *testing.T) {
 	}
 	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("symlink followed: %v", err)
+	}
+}
+
+// one builds a single tagged event and summarizes it.
+func one(syscall, name string) *alert {
+	const id = " msg=audit(1759924101.112:1): "
+	return summarize(groupIntoEvents([]string{
+		"type=SYSCALL" + id + "arch=c000003e " + syscall,
+		"type=PATH" + id + `name="` + name + `" nametype=NORMAL`,
+	})[0])
+}
+
+func TestKeyAndWatchesMustMatch(t *testing.T) {
+	stubUsers(t)
+	const ours = `syscall=257 a0=ffffff9c a2=0 key="honeytoken"`
+	cases := []struct {
+		syscall, name string
+		want          bool
+	}{
+		{ours, "/opt/honeytokens/AWS_PRODUCTION_KEYS.txt", true},
+		{ours, "/opt/honeytokens/new-file", true}, // directory watch
+		{ours, "/opt/honeytokens", true},
+		{ours, "/opt/internal-api/.env", true},
+		{ours, "/opt/internal-api/.env.bak", false},
+		{ours, "/opt/honeytokens-old/x", false},
+		{ours, "/opt/app/AWS_PRODUCTION_KEYS.txt", false},
+		{`syscall=257 key="other"`, "/opt/internal-api/.env", false},
+		{`syscall=257 key="honeytoken2"`, "/opt/internal-api/.env", false},
+		{`syscall=257 comm="honeytoken" key=(null)`, "/opt/internal-api/.env", false},
+	}
+	for _, c := range cases {
+		if got := one(c.syscall, c.name) != nil; got != c.want {
+			t.Errorf("%s %s: alert = %v, want %v", c.syscall, c.name, got, c.want)
+		}
+	}
+	if len(watches) != 6 {
+		t.Errorf("watches from honeywatch.rules = %v, want 6", watches)
+	}
+}
+
+func TestReusedSerial(t *testing.T) {
+	data, err := os.ReadFile("samples/audit.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubUsers(t)
+	log := strings.ReplaceAll(string(data), ":1350)", ":1201)")
+	var alerts []*alert
+	for _, ev := range groupIntoEvents(splitLines(log)) {
+		if a := summarize(ev); a != nil {
+			alerts = append(alerts, a)
+		}
+	}
+	if len(alerts) != 4 {
+		t.Fatalf("got %d alerts, want 4", len(alerts))
+	}
+	for i, want := range []int64{1759924101, 1759924501} {
+		if got := alerts[i].time.Unix(); got != want {
+			t.Errorf("alert %d at %d, want %d", i, got, want)
+		}
+	}
+}
+
+func TestNodePrefix(t *testing.T) {
+	stubUsers(t)
+	var lines []string
+	for _, node := range []string{"server1", "server2"} { // same ids on both hosts
+		for _, line := range readFromFile("samples/audit.log") {
+			lines = append(lines, "node="+node+" "+line)
+		}
+	}
+	n := 0
+	for _, ev := range groupIntoEvents(lines) {
+		if summarize(ev) != nil {
+			n++
+		}
+	}
+	if n != 8 {
+		t.Errorf("got %d alerts, want 8", n)
+	}
+}
+
+func TestEffectiveUser(t *testing.T) {
+	stubUsers(t)
+	for ids, want := range map[string]string{
+		"auid=1000 uid=1000 euid=0": "alice/root",
+		"auid=1000 uid=1001":        "alice/bob", // no euid recorded
+	} {
+		a := one(ids+` key="honeytoken"`, "/opt/internal-api/.env")
+		if got := a.user + "/" + a.effectiveUser; got != want {
+			t.Errorf("%s: got %s, want %s", ids, got, want)
+		}
+	}
+}
+
+func TestActionSeverity(t *testing.T) {
+	stubUsers(t)
+	cases := []struct{ syscall, action, severity string }{
+		// Read-only. The other arguments look like flags, to catch a wrong index.
+		{"syscall=2 a0=241 a1=0 a2=241", "open", "HIGH"},
+		{"syscall=257 a0=ffffff9c a1=241 a2=80000 a3=241", "open", "HIGH"}, // O_CLOEXEC
+		{"syscall=257", "open", "HIGH"},
+		// Destructive.
+		{"syscall=2 a0=0 a1=241 a2=0", "truncate", "CRITICAL"},
+		{"syscall=257 a0=ffffff9c a1=0 a2=241 a3=0", "truncate", "CRITICAL"},
+		{"syscall=257 a0=ffffff9c a1=0 a2=200 a3=0", "truncate", "CRITICAL"},
+		{"syscall=257 a0=ffffff9c a1=0 a2=441 a3=0", "write", "CRITICAL"}, // append
+		{"syscall=85", "truncate", "CRITICAL"},
+		{"syscall=82", "rename", "CRITICAL"},
+		{"syscall=264", "rename", "CRITICAL"},
+		{"syscall=316", "rename", "CRITICAL"},
+	}
+	for _, c := range cases {
+		a := one(c.syscall+` comm="mystery" key="honeytoken"`, "/opt/internal-api/.env")
+		if a.action != c.action || a.severity != c.severity {
+			t.Errorf("%s: got %s %s, want %s %s", c.syscall, a.action, a.severity, c.action, c.severity)
+		}
 	}
 }
