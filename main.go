@@ -42,6 +42,9 @@ const (
 	auditKey   = "honeytoken"
 	auditLog   = "/var/log/audit/audit.log"
 	timeLayout = "2006-01-02 15:04:05"
+
+	maxPending = 1000      // unfinished events held, and records held per event
+	maxLine    = 64 * 1024 // far above the kernel's limit of about 9 KB per record
 )
 
 //go:embed honeywatch.rules
@@ -60,13 +63,48 @@ var toolKinds = map[string]string{
 	"curl": "exfil", "wget": "exfil", "nc": "exfil", "base64": "exfil",
 }
 
-// x86_64 syscall numbers -> what the action was. Anything else is "other".
-var syscallActions = map[string]string{
-	"0": "read", "2": "open", "257": "open", "4": "stat", "6": "stat", "262": "stat",
-	"1": "write", "82": "rename", "87": "delete", "263": "delete",
-	"264": "rename", "316": "rename", "76": "truncate", "77": "truncate", "85": "truncate",
-	"90": "chmod", "268": "chmod", "92": "chown", "260": "chown", "188": "setxattr",
-	"59": "execute", "322": "execute",
+// syscallTable describes the syscalls of one CPU architecture, by number.
+type syscallTable struct {
+	actions map[string]string // what the action was; anything else is "other"
+	flagArg map[string]string // which argument of an open holds its flags
+	// Which arguments hold the directory that relative paths start from. None
+	// means always the CWD. Syscalls not listed are treated as using a0.
+	dirArgs map[string][]string
+}
+
+// Keyed by the arch= field. Other architectures get "other" for every action.
+var syscallTables = map[string]syscallTable{
+	"c000003e": { // x86_64
+		actions: map[string]string{
+			"0": "read", "2": "open", "257": "open", "4": "stat", "6": "stat", "262": "stat",
+			"1": "write", "82": "rename", "87": "delete", "263": "delete",
+			"264": "rename", "316": "rename", "76": "truncate", "77": "truncate", "85": "truncate",
+			"90": "chmod", "268": "chmod", "92": "chown", "260": "chown", "188": "setxattr",
+			"59": "execute", "322": "execute",
+		},
+		flagArg: map[string]string{"2": "a1", "257": "a2"},
+		dirArgs: map[string][]string{
+			"2": nil, "4": nil, "6": nil, "21": nil, "59": nil, "76": nil, // open stat lstat access execve truncate
+			"82": nil, "83": nil, "84": nil, "85": nil, "86": nil, "87": nil, // rename mkdir rmdir creat link unlink
+			"88": nil, "89": nil, "90": nil, "92": nil, "94": nil, // symlink readlink chmod chown lchown
+			"132": nil, "188": nil, "189": nil, "197": nil, "198": nil, "235": nil, // utime (l)setxattr (l)removexattr utimes
+			"264": {"a0", "a2"}, "265": {"a0", "a2"}, "316": {"a0", "a2"}, // renameat linkat renameat2
+			"266": {"a1"}, // symlinkat
+		},
+	},
+	"c00000b7": { // arm64
+		actions: map[string]string{
+			"63": "read", "56": "open", "79": "stat", "64": "write",
+			"38": "rename", "276": "rename", "35": "delete", "45": "truncate", "46": "truncate",
+			"53": "chmod", "54": "chown", "5": "setxattr", "221": "execute", "281": "execute",
+		},
+		flagArg: map[string]string{"56": "a2"},
+		dirArgs: map[string][]string{
+			"5": nil, "6": nil, "14": nil, "15": nil, "45": nil, "221": nil, // (l)setxattr (l)removexattr truncate execve
+			"37": {"a0", "a2"}, "38": {"a0", "a2"}, "276": {"a0", "a2"}, // linkat renameat renameat2
+			"36": {"a1"}, // symlinkat
+		},
+	},
 }
 
 // Which actions are worse than a plain read.
@@ -99,6 +137,7 @@ type record struct {
 type event struct {
 	id      string
 	time    time.Time
+	seen    time.Time // when we last read a record for it
 	records []record
 }
 
@@ -126,14 +165,24 @@ func fatalf(format string, args ...any) {
 // ---------------------------------------------------------------------------
 
 // readFromAuditd asks ausearch for every raw record tagged with our key.
-func readFromAuditd() []string {
+func readFromAuditd(onLine func(string)) {
 	cmd := exec.Command("ausearch", "-k", auditKey, "--raw")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
 	if errors.Is(err, exec.ErrNotFound) {
 		fatalf("ausearch not found. Is auditd installed? (sudo apt install auditd)")
 	}
+	if err != nil {
+		fatalf("ausearch failed: %v", err)
+	}
+	if err := eachLine(stdout, onLine); err != nil {
+		fatalf("ausearch failed: %v", err)
+	}
+	err = cmd.Wait()
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) {
 		fatalf("ausearch failed: %v", err)
@@ -141,10 +190,9 @@ func readFromAuditd() []string {
 	if err != nil && !strings.Contains(strings.ToLower(stderr.String()), "no matches") {
 		fatalf("ausearch failed: %s", strings.TrimSpace(stderr.String()))
 	}
-	return splitLines(stdout.String())
 }
 
-func readFromFile(path string) []string {
+func readFromFile(path string, onLine func(string)) {
 	var r io.Reader = os.Stdin
 	if path != "-" {
 		f, err := os.Open(path)
@@ -154,15 +202,28 @@ func readFromFile(path string) []string {
 		defer f.Close()
 		r = f
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
+	if err := eachLine(r, onLine); err != nil {
 		fatalf("%v", err)
 	}
-	return splitLines(string(data))
 }
 
-func splitLines(s string) []string {
-	return strings.Split(strings.TrimRight(s, "\n"), "\n")
+// eachLine streams lines to onLine, cutting off anything beyond maxLine.
+func eachLine(r io.Reader, onLine func(string)) error {
+	reader := bufio.NewReaderSize(r, maxLine)
+	tooLong := false // discarding the tail of an oversized line
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 && !tooLong {
+			onLine(string(chunk))
+		}
+		tooLong = err == bufio.ErrBufferFull
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil && !tooLong {
+			return err
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -224,24 +285,80 @@ func parseHeader(line string) (header, bool) {
 	return header{node + " " + timestamp + ":" + serial, parseTimestamp(timestamp), typ, rest}, true
 }
 
-// groupIntoEvents groups records by event id, keeping first-seen order.
-func groupIntoEvents(lines []string) []*event {
-	byID := map[string]*event{}
-	var order []*event
-	for _, line := range lines {
-		h, ok := parseHeader(line)
-		if !ok {
-			continue
-		}
-		ev, ok := byID[h.id]
-		if !ok {
-			ev = &event{id: h.id, time: h.time}
-			byID[h.id] = ev
-			order = append(order, ev)
-		}
-		ev.records = append(ev.records, record{h.typ, parseFields(h.rest)})
+// assembler groups records into events and hands over an alert for each finished
+// event that touched the bait. It holds only unfinished events with our key.
+type assembler struct {
+	pending  map[string]*event
+	onAlert  func(*alert)
+	parsed   bool // some line was an audit record
+	unparsed bool // some line was not
+}
+
+func newAssembler(onAlert func(*alert)) *assembler {
+	return &assembler{pending: map[string]*event{}, onAlert: onAlert}
+}
+
+func (as *assembler) add(line string) {
+	h, ok := parseHeader(line)
+	if !ok {
+		as.unparsed = as.unparsed || strings.TrimSpace(line) != ""
+		return
 	}
-	return order
+	as.parsed = true
+
+	// The kernel writes the call record first, and only it has the key.
+	ev := as.pending[h.id]
+	if ev == nil && !isCall(h.typ) {
+		return
+	}
+	fields := parseFields(h.rest)
+	if ev == nil {
+		if fields["key"] != auditKey {
+			return
+		}
+		if len(as.pending) >= maxPending {
+			as.flushOldest()
+		}
+		ev = &event{id: h.id, time: h.time}
+		as.pending[h.id] = ev
+	}
+	ev.records = append(ev.records, record{h.typ, fields})
+	ev.seen = time.Now()
+	// auditd ends each event with a PROCTITLE (or EOE) record.
+	if h.typ == "PROCTITLE" || h.typ == "EOE" || len(ev.records) >= maxPending {
+		as.flush(ev)
+	}
+}
+
+func (as *assembler) flush(ev *event) {
+	delete(as.pending, ev.id)
+	if a := summarize(ev); a != nil {
+		as.onAlert(a)
+	}
+}
+
+func (as *assembler) flushOldest() {
+	var oldest *event
+	for _, ev := range as.pending {
+		if oldest == nil || ev.seen.Before(oldest.seen) {
+			oldest = ev
+		}
+	}
+	as.flush(oldest)
+}
+
+// flushIdle hands over events that got no new record for at least d.
+func (as *assembler) flushIdle(d time.Duration) {
+	var idle []*event
+	for _, ev := range as.pending {
+		if time.Since(ev.seen) >= d {
+			idle = append(idle, ev)
+		}
+	}
+	sort.Slice(idle, func(i, j int) bool { return idle[i].id < idle[j].id })
+	for _, ev := range idle {
+		as.flush(ev)
+	}
 }
 
 // isCall reports whether a record type carries the audit key and the process.
@@ -265,24 +382,21 @@ func parseTimestamp(s string) time.Time {
 // usesCWD reports whether relative paths in this syscall start at the CWD, as
 // opposed to a directory descriptor we cannot look up. Unsure means false.
 func usesCWD(syscall map[string]string) bool {
-	if syscall["arch"] != "c000003e" { // the numbers below are x86_64 only
+	table, ok := syscallTables[syscall["arch"]]
+	if !ok {
 		return false
 	}
-	atCWD := func(arg string) bool { // AT_FDCWD (-100), as 32 or 64 bits
-		return syscall[arg] == "ffffff9c" || syscall[arg] == "ffffffffffffff9c"
+	args, ok := table.dirArgs[syscall["syscall"]]
+	if !ok {
+		args = []string{"a0"}
 	}
-	switch syscall["syscall"] {
-	case "2", "4", "6", "21", "59", "76", // open stat lstat access execve truncate
-		"82", "83", "84", "85", "86", "87", // rename mkdir rmdir creat link unlink
-		"88", "89", "90", "92", "94", // symlink readlink chmod chown lchown
-		"132", "188", "189", "197", "198", "235": // utime (l)setxattr (l)removexattr utimes
-		return true
-	case "264", "265", "316": // renameat linkat renameat2 take two directories
-		return atCWD("a0") && atCWD("a2")
-	case "266": // symlinkat
-		return atCWD("a1")
+	for _, arg := range args {
+		// AT_FDCWD (-100), as 32 or 64 bits
+		if syscall[arg] != "ffffff9c" && syscall[arg] != "ffffffffffffff9c" {
+			return false
+		}
 	}
-	return atCWD("a0")
+	return true
 }
 
 // baitPath picks the bait path an event touched, or "" if there is none.
@@ -329,18 +443,16 @@ func baitPath(ev *event, syscall map[string]string) string {
 // classifyAction names what the syscall did. Watch rules log the open and not
 // the writes after it, so the open flags are the only sign of a write.
 func classifyAction(syscall map[string]string) string {
-	action, ok := syscallActions[syscall["syscall"]]
+	table := syscallTables[syscall["arch"]] // empty if unsupported
+	number := syscall["syscall"]
+	action, ok := table.actions[number]
 	if !ok {
 		return "other"
 	}
 	if action != "open" {
 		return action
 	}
-	arg := "a1" // open(path, flags)
-	if syscall["syscall"] == "257" {
-		arg = "a2" // openat(dirfd, path, flags)
-	}
-	flags, err := strconv.ParseUint(syscall[arg], 16, 64)
+	flags, err := strconv.ParseUint(syscall[table.flagArg[number]], 16, 64)
 	switch {
 	case err != nil:
 		return "open"
@@ -449,22 +561,11 @@ func follow(path string, onAlert func(*alert)) error {
 		return err
 	}
 
-	pending := map[string]*event{}     // event id -> event
-	lastSeen := map[string]time.Time{} // event id -> time we last got a record for it
-
-	flush := func(id string) {
-		ev := pending[id]
-		delete(pending, id)
-		delete(lastSeen, id)
-		if a := summarize(ev); a != nil {
-			onAlert(a)
-		}
-	}
-
+	as := newAssembler(onAlert)
 	reader := bufio.NewReader(f)
-	var partial string  // a line auditd has not finished writing yet
-	var next *os.File   // the replacement log, while we drain the old one
-	understood := false // a record parsed, or we already warned that none do
+	var partial string // a line auditd has not finished writing yet
+	var next *os.File  // the replacement log, while we drain the old one
+	warned := false
 	for {
 		chunk, err := reader.ReadString('\n')
 		if err != nil && err != io.EOF {
@@ -491,49 +592,15 @@ func follow(path string, onAlert func(*alert)) error {
 			if next != nil || restarted {
 				continue
 			}
-			var stale []string
-			for id, t := range lastSeen {
-				if time.Since(t) > 2*time.Second {
-					stale = append(stale, id)
-				}
-			}
-			sort.Strings(stale)
-			for _, id := range stale {
-				flush(id)
-			}
+			as.flushIdle(2 * time.Second)
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
-		line := partial + chunk
+		as.add(partial + chunk)
 		partial = ""
-
-		h, ok := parseHeader(line)
-		if !ok {
-			if !understood && strings.TrimSpace(line) != "" {
-				warnUnparsed()
-				understood = true
-			}
-			continue
-		}
-		understood = true
-
-		// The kernel writes the call record first, and only it has the key.
-		ev := pending[h.id]
-		if ev == nil && !isCall(h.typ) {
-			continue
-		}
-		fields := parseFields(h.rest)
-		if ev == nil {
-			if fields["key"] != auditKey {
-				continue
-			}
-			ev = &event{id: h.id, time: h.time}
-			pending[h.id] = ev
-		}
-		ev.records = append(ev.records, record{h.typ, fields})
-		lastSeen[h.id] = time.Now()
-		if h.typ == "PROCTITLE" || h.typ == "EOE" {
-			flush(h.id)
+		if as.unparsed && !as.parsed && !warned {
+			warnUnparsed()
+			warned = true
 		}
 	}
 }
@@ -669,6 +736,17 @@ func sortedKeys(set map[string]bool) []string {
 	return keys
 }
 
+// checkFollowFlags rejects flags that live mode, which never ends, cannot honor.
+func checkFollowFlags(file, report string) error {
+	if report != "" {
+		return errors.New("--report does not work with --follow; run it without --follow")
+	}
+	if file == "-" {
+		return errors.New("--follow needs a log file, not stdin ('-')")
+	}
+	return nil
+}
+
 func main() {
 	var (
 		file       string
@@ -679,7 +757,7 @@ func main() {
 	fileHelp := "read raw audit records from `PATH` ('-' for stdin) instead of ausearch"
 	flag.StringVar(&file, "file", "", fileHelp)
 	flag.StringVar(&file, "f", "", "shorthand for --file")
-	flag.BoolVar(&followMode, "follow", false, "tail "+auditLog+" and print alerts as they happen")
+	flag.BoolVar(&followMode, "follow", false, "tail "+auditLog+" and print alerts as they happen (not with --report or --file -)")
 	flag.BoolVar(&useSyslog, "syslog", false, "also send each alert to syslog (auth.crit)")
 	flag.StringVar(&report, "report", "", "also write a Markdown incident report to `PATH`")
 	flag.Usage = func() {
@@ -689,6 +767,10 @@ func main() {
 	flag.Parse()
 
 	if followMode {
+		if err := checkFollowFlags(file, report); err != nil {
+			fmt.Fprintf(os.Stderr, "honeywatch: %v\n", err)
+			os.Exit(2)
+		}
 		logPath := file
 		if logPath == "" {
 			logPath = auditLog
@@ -703,24 +785,18 @@ func main() {
 		fatalf("honeywatch: %v", err)
 	}
 
-	var lines []string
+	var alerts []*alert
+	as := newAssembler(func(a *alert) { alerts = append(alerts, a) })
 	if file != "" {
-		lines = readFromFile(file)
+		readFromFile(file, as.add)
 	} else {
-		lines = readFromAuditd()
+		readFromAuditd(as.add)
 	}
+	as.flushIdle(0) // input is over, so nothing pending can grow
 
-	events := groupIntoEvents(lines)
-	if len(events) == 0 && strings.TrimSpace(strings.Join(lines, "")) != "" {
+	if as.unparsed && !as.parsed {
 		warnUnparsed()
 		return // "All quiet" would be a false promise
-	}
-
-	var alerts []*alert
-	for _, ev := range events {
-		if a := summarize(ev); a != nil {
-			alerts = append(alerts, a)
-		}
 	}
 
 	if len(alerts) == 0 {

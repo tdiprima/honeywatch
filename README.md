@@ -69,7 +69,14 @@ sudo honeywatch --report incident.md   # also write a Markdown incident report
 honeywatch --file samples/audit.log    # parse a saved log (no root needed)
 ```
 
-Flags combine, e.g. `--follow --syslog` is what the systemd service runs.
+| Flag | With `--follow` |
+|------|-----------------|
+| `--syslog` | yes; this is what the systemd service runs |
+| `--file PATH` | yes; follows that log instead of `/var/log/audit/audit.log` |
+| `--file -` | no; stdin cannot be followed |
+| `--report PATH` | no; live mode never ends, so there is no point to write it |
+
+Without `--follow`, all flags combine. Alerts are sorted by time, so they print once the input ends.
 
 ### Severity
 
@@ -110,7 +117,7 @@ cat samples/audit.log | ./honeywatch --file -
 
 ## Caveats
 
-- Syscall-to-action mapping assumes x86_64. On arm64 the numbers differ and actions will show as `other`.
+- Actions are known for x86_64 and arm64 syscalls. Other architectures, including 32-bit programs, show as `other`.
 - Re-running `plant_honeytokens.sh` reads the existing bait to compare it, which trips the wire. That is expected.
 - `plant_honeytokens.sh` never overwrites. If a bait path already holds something else, it stops with an error.
 - A file shown as `unresolved:NAME` was opened relative to a directory auditd did not record. Treat it as a real hit.

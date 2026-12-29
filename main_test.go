@@ -28,11 +28,19 @@ func sampleAlerts(t *testing.T) []*alert {
 	t.Helper()
 	stubUsers(t)
 	var alerts []*alert
-	for _, ev := range groupIntoEvents(readFromFile("samples/audit.log")) {
-		if a := summarize(ev); a != nil {
-			alerts = append(alerts, a)
-		}
+	as := newAssembler(func(a *alert) { alerts = append(alerts, a) })
+	readFromFile("samples/audit.log", as.add)
+	as.flushIdle(0)
+	return alerts
+}
+
+func alertsFrom(lines ...string) []*alert {
+	var alerts []*alert
+	as := newAssembler(func(a *alert) { alerts = append(alerts, a) })
+	for _, line := range lines {
+		as.add(line)
 	}
+	as.flushIdle(0)
 	return alerts
 }
 
@@ -126,6 +134,9 @@ func TestBaitPaths(t *testing.T) {
 		{"relative elsewhere", cwdOpen, `cwd="/etc"`, []string{`name="hostname"`}, ""},
 		{"unknown dirfd", "syscall=257 a0=5", `cwd="/root"`, []string{`name="AWS.txt"`}, "unresolved:AWS.txt"},
 		{"second dirfd unknown", "syscall=316 a0=ffffff9c a2=5", `cwd="/root"`, []string{`name="AWS.txt"`}, "unresolved:AWS.txt"},
+		{"arm64 openat", "arch=c00000b7 syscall=56 a0=ffffff9c", inBait, []string{`name="AWS.txt"`}, "/opt/honeytokens/AWS.txt"},
+		{"arm64 unknown dirfd", "arch=c00000b7 syscall=35 a0=5", inBait, []string{`name="AWS.txt"`}, "unresolved:AWS.txt"},
+		{"unsupported arch", "arch=40000003 syscall=5 a0=ffffff9c", inBait, []string{`name="AWS.txt"`}, "unresolved:AWS.txt"},
 		{"no cwd record", cwdOpen, "", []string{`name="AWS.txt"`}, "unresolved:AWS.txt"},
 		{"descriptor only", "syscall=91 a0=3", inBait, []string{`name=(null)`}, "unresolved:(null)"},
 		{"hex cwd", cwdOpen, "cwd=2F6F70742F6D7920646972", []string{`name="../honeytokens/AWS.txt"`}, "/opt/honeytokens/AWS.txt"},
@@ -144,8 +155,8 @@ func TestBaitPaths(t *testing.T) {
 			lines = append(lines, "type=PATH"+id+p)
 		}
 		got := ""
-		if a := summarize(groupIntoEvents(lines)[0]); a != nil {
-			got = a.file
+		if alerts := alertsFrom(lines...); len(alerts) > 0 {
+			got = alerts[0].file
 		}
 		if got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
@@ -289,10 +300,14 @@ func TestPlantNeverOverwrites(t *testing.T) {
 // one builds a single tagged event and summarizes it.
 func one(syscall, name string) *alert {
 	const id = " msg=audit(1759924101.112:1): "
-	return summarize(groupIntoEvents([]string{
-		"type=SYSCALL" + id + "arch=c000003e " + syscall,
-		"type=PATH" + id + `name="` + name + `" nametype=NORMAL`,
-	})[0])
+	alerts := alertsFrom(
+		"type=SYSCALL"+id+"arch=c000003e "+syscall,
+		"type=PATH"+id+`name="`+name+`" nametype=NORMAL`,
+	)
+	if len(alerts) == 0 {
+		return nil
+	}
+	return alerts[0]
 }
 
 func TestKeyAndWatchesMustMatch(t *testing.T) {
@@ -330,12 +345,7 @@ func TestReusedSerial(t *testing.T) {
 	}
 	stubUsers(t)
 	log := strings.ReplaceAll(string(data), ":1350)", ":1201)")
-	var alerts []*alert
-	for _, ev := range groupIntoEvents(splitLines(log)) {
-		if a := summarize(ev); a != nil {
-			alerts = append(alerts, a)
-		}
-	}
+	alerts := alertsFrom(strings.Split(log, "\n")...)
 	if len(alerts) != 4 {
 		t.Fatalf("got %d alerts, want 4", len(alerts))
 	}
@@ -350,17 +360,11 @@ func TestNodePrefix(t *testing.T) {
 	stubUsers(t)
 	var lines []string
 	for _, node := range []string{"server1", "server2"} { // same ids on both hosts
-		for _, line := range readFromFile("samples/audit.log") {
+		readFromFile("samples/audit.log", func(line string) {
 			lines = append(lines, "node="+node+" "+line)
-		}
+		})
 	}
-	n := 0
-	for _, ev := range groupIntoEvents(lines) {
-		if summarize(ev) != nil {
-			n++
-		}
-	}
-	if n != 8 {
+	if n := len(alertsFrom(lines...)); n != 8 {
 		t.Errorf("got %d alerts, want 8", n)
 	}
 }
@@ -394,11 +398,83 @@ func TestActionSeverity(t *testing.T) {
 		{"syscall=82", "rename", "CRITICAL"},
 		{"syscall=264", "rename", "CRITICAL"},
 		{"syscall=316", "rename", "CRITICAL"},
+		// arm64. The last arch= wins over the x86_64 default in one().
+		{"arch=c00000b7 syscall=35", "delete", "CRITICAL"},
+		{"arch=c00000b7 syscall=38", "rename", "CRITICAL"},
+		{"arch=c00000b7 syscall=276", "rename", "CRITICAL"},
+		{"arch=c00000b7 syscall=221", "execute", "CRITICAL"},
+		{"arch=c00000b7 syscall=56 a0=ffffff9c a1=241 a2=0", "open", "HIGH"},
+		{"arch=c00000b7 syscall=56 a0=ffffff9c a1=0 a2=241", "truncate", "CRITICAL"},
+		{"arch=c00000b7 syscall=59", "other", "HIGH"},  // pipe2, execve on x86_64
+		{"arch=c00000b7 syscall=263", "other", "HIGH"}, // unlinkat on x86_64
+		{"arch=40000003 syscall=87", "other", "HIGH"},  // i386, no table
 	}
 	for _, c := range cases {
 		a := one(c.syscall+` comm="mystery" key="honeytoken"`, "/opt/internal-api/.env")
 		if a.action != c.action || a.severity != c.severity {
 			t.Errorf("%s: got %s %s, want %s %s", c.syscall, a.action, a.severity, c.action, c.severity)
 		}
+	}
+}
+
+func TestFollowFlags(t *testing.T) {
+	for _, c := range []struct {
+		file, report string
+		ok           bool
+	}{
+		{"", "", true},
+		{"audit.log", "", true},
+		{"-", "", false},
+		{"", "incident.md", false},
+	} {
+		if err := checkFollowFlags(c.file, c.report); (err == nil) != c.ok {
+			t.Errorf("file=%q report=%q: %v", c.file, c.report, err)
+		}
+	}
+}
+
+func TestPendingIsBounded(t *testing.T) {
+	stubUsers(t)
+	n := 0
+	as := newAssembler(func(*alert) { n++ })
+	const total = maxPending + 500
+	for pid := 0; pid < total; pid++ {
+		lines := strings.SplitAfter(auditEvent(pid), "\n")
+		for _, line := range lines[:3] { // no PROCTITLE: never finished
+			as.add(line)
+			as.add(strings.ReplaceAll(line, "audit(17", "audit(16")[:60]) // no key: not kept
+		}
+		if len(as.pending) > maxPending {
+			t.Fatalf("%d events pending, limit %d", len(as.pending), maxPending)
+		}
+	}
+	if n != 500 {
+		t.Errorf("%d alerts before the end, want 500", n)
+	}
+	as.flushIdle(0)
+	if n != total {
+		t.Errorf("%d alerts, want %d", n, total)
+	}
+
+	// One event that never ends must not grow without limit either.
+	lines := strings.SplitAfter(auditEvent(1), "\n")
+	as.add(lines[0])
+	for i := 0; i < 2*maxPending; i++ {
+		as.add(lines[2])
+	}
+	if len(as.pending) != 0 || n != total+1 {
+		t.Errorf("endless event: %d pending, %d alerts", len(as.pending), n-total)
+	}
+}
+
+func TestEachLine(t *testing.T) {
+	var got []string
+	input := "a\n" + strings.Repeat("x", 3*maxLine) + "\nb\n\nlast"
+	if err := eachLine(strings.NewReader(input), func(l string) { got = append(got, l) }); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a\n", strings.Repeat("x", maxLine), "b\n", "\n", "last"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("got %d lines, want %d", len(got), len(want))
 	}
 }
